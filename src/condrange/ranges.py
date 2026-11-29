@@ -5,38 +5,42 @@ from __future__ import annotations
 from email.utils import parsedate_to_datetime
 
 
+def _is_digits(text):
+    return bool(text) and all("0" <= ch <= "9" for ch in text)
+
+
 def parse_range(value):
     if value is None:
         return None
     text = str(value).strip()
     unit, _, spec = text.partition("=")
-    if unit.strip() != "bytes":
+    if unit.strip().lower() != "bytes":
         return None
     ranges = []
     for piece in spec.split(","):
-        token = piece
+        token = piece.strip()
         if not token:
             continue
-        left, sep, right = token.partition("-")
-        if not sep:
-            return None
+        left, _, right = token.partition("-")
+        left = left.strip()
+        right = right.strip()
         if not left and not right:
             return None
         if not left:
-            if not right.isdigit():
+            if not _is_digits(right):
                 return None
             count = int(right)
             if count <= 0:
                 return None
-            ranges.append((0, count))
+            ranges.append((None, count))
             continue
-        if not left.isdigit():
+        if not _is_digits(left):
             return None
         start = int(left)
         if not right:
             ranges.append((start, None))
             continue
-        if not right.isdigit():
+        if not _is_digits(right):
             return None
         end = int(right)
         if end < start:
@@ -49,8 +53,11 @@ def parse_range(value):
 
 def content_range(total, start, end):
     if total is None:
-        return "bytes %d-%d/0" % (start, end + 1)
-    return "bytes %d-%d/%d" % (start, end + 1, total)
+        return "bytes %d-%d/*" % (start, end)
+    last = total - 1
+    if end > last:
+        end = last
+    return "bytes %d-%d/%d" % (start, end, total)
 
 
 def if_range_matches(if_range, etag, last_modified):
@@ -58,12 +65,13 @@ def if_range_matches(if_range, etag, last_modified):
     if not text:
         return False
     if text.startswith("W/"):
-        text = text[2:]
-    if etag is not None and str(etag).startswith("W/"):
-        tag = str(etag)[2:]
-    else:
-        tag = str(etag) if etag is not None else None
+        return False
     if text.startswith('"'):
+        if etag is None:
+            return False
+        tag = str(etag)
+        if tag.startswith("W/"):
+            return False
         return text == tag
     try:
         moment = parsedate_to_datetime(text)
@@ -75,7 +83,7 @@ def if_range_matches(if_range, etag, last_modified):
         stamp = parsedate_to_datetime(str(last_modified))
     except (TypeError, ValueError):
         return False
-    return stamp >= moment
+    return stamp <= moment
 
 
 def select_ranges(total, ranges):
@@ -85,11 +93,17 @@ def select_ranges(total, ranges):
     last = total - 1
     for start, end in ranges:
         if start is None:
-            selected.append((0, last))
+            count = end
+            if count is None or count <= 0:
+                continue
+            if count >= total:
+                selected.append((0, last))
+            else:
+                selected.append((total - count, last))
             continue
         if start > last:
             continue
-        stop = last if end is None else end
+        stop = last if end is None else min(end, last)
         if start > stop:
             continue
         selected.append((start, stop))
@@ -102,5 +116,9 @@ def plan(etag, last_modified, if_range, total, range_header):
     ranges = parse_range(range_header)
     if ranges is None:
         return ("full", [])
+    if if_range is not None and not if_range_matches(if_range, etag, last_modified):
+        return ("full", [])
     selected = select_ranges(total, ranges)
+    if not selected:
+        return ("unsatisfiable", [])
     return ("partial", selected)
